@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 import os
 import threading
+import mediapipe as mp
 
 ROSTROS_DIR = "rostros"
 rostros_conocidos = []
@@ -19,11 +20,27 @@ for archivo in os.listdir(ROSTROS_DIR):
 
 print(f" {len(nombres_conocidos)} rostros cargados: {nombres_conocidos}")
 
+# MediaPipe face detector — min_detection_confidence filters weak detections
+mp_face = mp.solutions.face_detection.FaceDetection(min_detection_confidence=0.6)
 
 frame_actual = None
 resultados = []
 lock = threading.Lock()
 frame_event = threading.Event()
+
+
+def mediapipe_a_ubicaciones(detecciones, h, w):
+    """Convert MediaPipe relative bboxes to (top, right, bottom, left) pixel tuples."""
+    ubicaciones = []
+    for det in detecciones:
+        bb = det.location_data.relative_bounding_box
+        left   = max(0, int(bb.xmin * w))
+        top    = max(0, int(bb.ymin * h))
+        right  = min(w, int((bb.xmin + bb.width) * w))
+        bottom = min(h, int((bb.ymin + bb.height) * h))
+        ubicaciones.append((top, right, bottom, left))
+    return ubicaciones
+
 
 def procesar_frame():
     global frame_actual, resultados
@@ -38,28 +55,36 @@ def procesar_frame():
             frame_actual = None
             frame_event.clear()
 
-        small = cv2.resize(frame, (0, 0), fx=0.25, fy=0.25)
-        rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        h, w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-        ubicaciones = face_recognition.face_locations(rgb_small, model="hog")
-        encodings = face_recognition.face_encodings(rgb_small, ubicaciones, model="small")
+        # MediaPipe detection on full-resolution frame
+        resultado_mp = mp_face.process(rgb)
 
         nuevos = []
-        for enc, (top, right, bottom, left) in zip(encodings, ubicaciones):
-            nombre = "DESCONOCIDO"
-            color = (0, 0, 255)
+        if resultado_mp.detections:
+            ubicaciones = mediapipe_a_ubicaciones(resultado_mp.detections, h, w)
+            encodings = face_recognition.face_encodings(rgb, ubicaciones, model="small")
 
-            if rostros_conocidos:
-                distancias = face_recognition.face_distance(rostros_conocidos, enc)
-                mejor = np.argmin(distancias)
-                if distancias[mejor] < 0.5:
-                    nombre = nombres_conocidos[mejor]
-                    color = (0, 255, 0)
+            for enc, (top, right, bottom, left), det in zip(
+                encodings, ubicaciones, resultado_mp.detections
+            ):
+                nombre = "DESCONOCIDO"
+                color = (0, 0, 255)
+                confianza = det.score[0]
 
-            nuevos.append((top*4, right*4, bottom*4, left*4, nombre, color))
+                if rostros_conocidos:
+                    distancias = face_recognition.face_distance(rostros_conocidos, enc)
+                    mejor = np.argmin(distancias)
+                    if distancias[mejor] < 0.5:
+                        nombre = nombres_conocidos[mejor]
+                        color = (0, 255, 0)
+
+                nuevos.append((top, right, bottom, left, nombre, color, confianza))
 
         with lock:
             resultados = nuevos
+
 
 hilo = threading.Thread(target=procesar_frame, daemon=True)
 hilo.start()
@@ -82,10 +107,11 @@ while True:
     with lock:
         res_actuales = resultados.copy()
 
-    for (top, right, bottom, left, nombre, color) in res_actuales:
+    for (top, right, bottom, left, nombre, color, confianza) in res_actuales:
         cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
         cv2.rectangle(frame, (left, bottom), (right, bottom + 30), color, -1)
-        cv2.putText(frame, nombre, (left + 6, bottom + 22),
+        etiqueta = f"{nombre} ({confianza:.0%})"
+        cv2.putText(frame, etiqueta, (left + 6, bottom + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
     fps = video.get(cv2.CAP_PROP_FPS)
