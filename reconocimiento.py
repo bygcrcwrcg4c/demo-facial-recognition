@@ -54,17 +54,23 @@ _detector_opts = mp_vision.FaceDetectorOptions(
 detector = mp_vision.FaceDetector.create_from_options(_detector_opts)
 
 
+ESCALA_DETECCION = 0.5   # MediaPipe corre sobre frame reducido → ~4× menos píxeles
+
+
 def detecciones_a_ubicaciones(
-    detecciones: list, h: int, w: int
+    detecciones: list, h: int, w: int, escala: float = 1.0
 ) -> list[tuple[int, int, int, int]]:
-    """Convierte BoundingBox de Tasks API a tuplas (top, right, bottom, left)."""
+    """Convierte BoundingBox de Tasks API a tuplas (top, right, bottom, left).
+
+    Si escala < 1, las coords vienen del frame reducido y se proyectan al tamaño original.
+    """
     ubicaciones = []
     for det in detecciones:
-        bb = det.bounding_box          # origin_x/y, width, height en píxeles
-        left   = max(0, bb.origin_x)
-        top    = max(0, bb.origin_y)
-        right  = min(w, bb.origin_x + bb.width)
-        bottom = min(h, bb.origin_y + bb.height)
+        bb = det.bounding_box
+        left   = max(0, int(bb.origin_x / escala))
+        top    = max(0, int(bb.origin_y / escala))
+        right  = min(w, int((bb.origin_x + bb.width) / escala))
+        bottom = min(h, int((bb.origin_y + bb.height) / escala))
         ubicaciones.append((top, right, bottom, left))
     return ubicaciones
 
@@ -98,15 +104,20 @@ def procesar_frame() -> None:
         h, w = frame.shape[:2]
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-        # 1. Detección rápida con MediaPipe Tasks
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        # 1. Detección rápida en frame reducido (4× menos píxeles para MediaPipe)
+        h_s, w_s = int(h * ESCALA_DETECCION), int(w * ESCALA_DETECCION)
+        rgb_small = cv2.resize(rgb, (w_s, h_s), interpolation=cv2.INTER_AREA)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
         resultado_mp = detector.detect(mp_image)
 
         nuevos: list = []
         if resultado_mp.detections:
-            ubicaciones = detecciones_a_ubicaciones(resultado_mp.detections, h, w)
+            # Proyectar coords de vuelta al tamaño original para face_recognition
+            ubicaciones = detecciones_a_ubicaciones(
+                resultado_mp.detections, h, w, escala=ESCALA_DETECCION
+            )
 
-            # 2. Encodings precisos de face_recognition solo en las ROI detectadas
+            # 2. Encodings precisos de face_recognition en frame original
             encodings = face_recognition.face_encodings(rgb, ubicaciones, model="small")
 
             for enc, (top, right, bottom, left), det in zip(
@@ -146,9 +157,9 @@ while True:
 
     frame_count += 1
 
-    # Enviar un frame al hilo cada 5 frames para reducir carga de CPU
+    # Enviar un frame al hilo cada 3 frames (detección más ágil al reducir resolución)
     with lock:
-        if frame_count % 5 == 0 and frame_actual is None:
+        if frame_count % 3 == 0 and frame_actual is None:
             frame_actual = frame.copy()
             frame_event.set()
 
